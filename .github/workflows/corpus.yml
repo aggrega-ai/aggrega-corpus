@@ -2,7 +2,11 @@ name: Corpus
 
 # Holds the aggrega binary of aggrega-cli's main to the frozen v1beta1 documents,
 # nightly and on demand, on GitHub-hosted runners. A run started by hand can name
-# another commit, tag or branch of aggrega-cli and of aggrega-hub to judge.
+# another commit, tag or branch of aggrega-cli and of aggrega-hub to judge, and of
+# aggrega-pdk, aggrega-abi and aggrega-schemas to build the binary against in
+# place of the releases its go.mod requires, through a Go workspace (aggrega-cli's
+# scripts/sibling-workspace.sh); the guests the binary embeds are still built
+# against the releases.
 #
 #   changed  Reads the commits of aggrega-cli and aggrega-hub to judge once (the
 #            heads of main, unless the run names others), so every later job uses the
@@ -11,7 +15,8 @@ name: Corpus
 #            built a binary (its build job's marker artifact, cli-main-<commit>,
 #            names the aggrega-cli commit it built), and skips every later job when
 #            that run built the same aggrega-cli commit over the same commit of this
-#            repository. A run started by hand always runs.
+#            repository. Only scheduled runs, and runs whose title is a scheduled
+#            run's, count. A run started by hand always runs.
 #   build    Builds aggrega from that aggrega-cli commit with aggrega-cli's own
 #            scripts/build.sh, the build its release makes the published binary
 #            with: the embedded guests regenerated with the Rust toolchains they pin,
@@ -42,13 +47,30 @@ on:
         required: false
         default: main
         type: string
+      aggrega-pdk:
+        description: 'The aggrega-pdk commit, tag or branch the binary is built against; empty for the release go.mod requires.'
+        required: false
+        default: ''
+        type: string
+      aggrega-abi:
+        description: 'The aggrega-abi commit, tag or branch the binary is built against; empty for the release go.mod requires.'
+        required: false
+        default: ''
+        type: string
+      aggrega-schemas:
+        description: 'The aggrega-schemas commit, tag or branch the binary is built against; empty for the release go.mod requires.'
+        required: false
+        default: ''
+        type: string
 
-run-name: "Corpus: aggrega-cli@${{ inputs.aggrega-cli || 'main' }} aggrega-hub@${{ inputs.aggrega-hub || 'main' }}"
+run-name: "Corpus: aggrega-cli@${{ inputs.aggrega-cli || 'main' }} aggrega-hub@${{ inputs.aggrega-hub || 'main' }} aggrega-pdk@${{ inputs.aggrega-pdk || 'go.mod' }} aggrega-abi@${{ inputs.aggrega-abi || 'go.mod' }} aggrega-schemas@${{ inputs.aggrega-schemas || 'go.mod' }}"
 
 permissions: {}
 
+# A run started by hand has a group of its own, so hand runs never cancel or
+# displace one another.
 concurrency:
-  group: corpus-${{ github.ref }}-${{ inputs.aggrega-cli || 'main' }}
+  group: corpus-${{ github.event_name == 'workflow_dispatch' && github.run_id || format('{0}-main', github.ref) }}
   cancel-in-progress: false
 
 jobs:
@@ -89,13 +111,17 @@ jobs:
           workflow="${workflow##*/}"
           built=""
           built_over=""
+          # A run counts when it read every other repository at its default: a
+          # scheduled one, or one whose title is this scheduled run's.
+          title="$(gh api "repos/$REPO/actions/runs/$GITHUB_RUN_ID" --jq .display_title)"
           while read -r id commit; do
             [ -n "$id" ] || continue
             built="$(gh api "repos/$REPO/actions/runs/$id/artifacts" \
               --jq '[.artifacts[].name | select(startswith("cli-main-")) | ltrimstr("cli-main-")] | first // empty')"
             if [ -n "$built" ]; then built_over="$commit"; break; fi
-          done < <(gh api "repos/$REPO/actions/workflows/$workflow/runs?branch=main&status=success&per_page=30" \
-            --jq '.workflow_runs[] | "\(.id) \(.head_sha)"')
+          done < <(gh api "repos/$REPO/actions/workflows/$workflow/runs?branch=main&status=success&per_page=100" \
+            | jq -r --arg title "$title" \
+              '.workflow_runs[] | select(.event == "schedule" or .display_title == $title) | "\(.id) \(.head_sha)"')
           if [ "$built" = "$cli" ] && [ "$built_over" = "$CORPUS_COMMIT" ]; then
             echo "::notice::the newest green run already judged aggrega-cli $cli over this commit; nothing to run"
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -138,6 +164,33 @@ jobs:
           go-version-file: aggrega-cli/go.mod
           cache: false
 
+      - name: Check out aggrega-pdk beside it, when the run names one
+        if: ${{ inputs.aggrega-pdk }}
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: aggrega-ai/aggrega-pdk
+          ref: ${{ inputs.aggrega-pdk }}
+          path: aggrega-pdk
+          persist-credentials: false
+
+      - name: Check out aggrega-abi beside it, when the run names one
+        if: ${{ inputs.aggrega-abi }}
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: aggrega-ai/aggrega-abi
+          ref: ${{ inputs.aggrega-abi }}
+          path: aggrega-abi
+          persist-credentials: false
+
+      - name: Check out aggrega-schemas beside it, when the run names one
+        if: ${{ inputs.aggrega-schemas }}
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: aggrega-ai/aggrega-schemas
+          ref: ${{ inputs.aggrega-schemas }}
+          path: aggrega-schemas
+          persist-credentials: false
+
       - name: Install the Rust toolchains the guests pin
         # aggrega-cli's own installer, the one its release build runs: a pinned and
         # verified rustup under the runner's temporary directory, installing the
@@ -145,6 +198,33 @@ jobs:
         # setting RUSTUP_HOME, CARGO_HOME and the path for every later step (see its
         # --help).
         run: aggrega-cli/scripts/install-guest-rust-toolchains.sh --github-env "$RUNNER_TEMP/rust"
+
+      - name: Build against the sibling checkouts this run names
+        # aggrega-cli's scripts/sibling-workspace.sh (its --help is the contract)
+        # writes a Go workspace that replaces the module of each one named; the
+        # GOWORK set here is what every later step of the job runs go with.
+        if: ${{ inputs.aggrega-pdk || inputs.aggrega-abi || inputs.aggrega-schemas }}
+        env:
+          PDK: ${{ inputs.aggrega-pdk }}
+          ABI: ${{ inputs.aggrega-abi }}
+          SCHEMAS: ${{ inputs.aggrega-schemas }}
+        run: |
+          set -euo pipefail
+          siblings=()
+          [ -z "$PDK" ] || siblings+=("aggrega-pdk=$GITHUB_WORKSPACE/aggrega-pdk")
+          [ -z "$ABI" ] || siblings+=("aggrega-abi=$GITHUB_WORKSPACE/aggrega-abi")
+          [ -z "$SCHEMAS" ] || siblings+=("aggrega-schemas=$GITHUB_WORKSPACE/aggrega-schemas")
+          work="$(aggrega-cli/scripts/sibling-workspace.sh "$RUNNER_TEMP/workspace" "${siblings[@]}")"
+          echo "GOWORK=$work" >> "$GITHUB_ENV"
+          echo "SIBLINGS=${siblings[*]}" >> "$GITHUB_ENV"
+
+      - name: Show the modules the compiler is built from
+        # Fails when a module of a named repository is read from anywhere else.
+        if: ${{ inputs.aggrega-pdk || inputs.aggrega-abi || inputs.aggrega-schemas }}
+        run: |
+          set -euo pipefail
+          read -ra siblings <<< "$SIBLINGS"
+          aggrega-cli/scripts/sibling-workspace.sh --show "${siblings[@]}"
 
       - name: Build the binary with its embedded guests
         run: aggrega-cli/scripts/build.sh
