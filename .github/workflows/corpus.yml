@@ -73,6 +73,13 @@ concurrency:
   group: corpus-${{ github.event_name == 'workflow_dispatch' && github.run_id || format('{0}-main', github.ref) }}
   cancel-in-progress: false
 
+env:
+  # Non-empty for each sibling repository the run names, as
+  # aggrega-cli's scripts/sibling-workspace.sh --github-env reads them.
+  SIBLING_PDK: ${{ inputs.aggrega-pdk }}
+  SIBLING_ABI: ${{ inputs.aggrega-abi }}
+  SIBLING_SCHEMAS: ${{ inputs.aggrega-schemas }}
+
 jobs:
   changed:
     name: Whether aggrega-cli's main or this corpus moved since the last green build
@@ -200,31 +207,11 @@ jobs:
         run: aggrega-cli/scripts/install-guest-rust-toolchains.sh --github-env "$RUNNER_TEMP/rust"
 
       - name: Build against the sibling checkouts this run names
-        # aggrega-cli's scripts/sibling-workspace.sh (its --help is the contract)
-        # writes a Go workspace that replaces the module of each one named; the
-        # GOWORK set here is what every later step of the job runs go with.
-        if: ${{ inputs.aggrega-pdk || inputs.aggrega-abi || inputs.aggrega-schemas }}
-        env:
-          PDK: ${{ inputs.aggrega-pdk }}
-          ABI: ${{ inputs.aggrega-abi }}
-          SCHEMAS: ${{ inputs.aggrega-schemas }}
-        run: |
-          set -euo pipefail
-          siblings=()
-          [ -z "$PDK" ] || siblings+=("aggrega-pdk=$GITHUB_WORKSPACE/aggrega-pdk")
-          [ -z "$ABI" ] || siblings+=("aggrega-abi=$GITHUB_WORKSPACE/aggrega-abi")
-          [ -z "$SCHEMAS" ] || siblings+=("aggrega-schemas=$GITHUB_WORKSPACE/aggrega-schemas")
-          work="$(aggrega-cli/scripts/sibling-workspace.sh "$RUNNER_TEMP/workspace" "${siblings[@]}")"
-          echo "GOWORK=$work" >> "$GITHUB_ENV"
-          echo "SIBLINGS=${siblings[*]}" >> "$GITHUB_ENV"
-
-      - name: Show the modules the compiler is built from
-        # Fails when a module of a named repository is read from anywhere else.
-        if: ${{ inputs.aggrega-pdk || inputs.aggrega-abi || inputs.aggrega-schemas }}
-        run: |
-          set -euo pipefail
-          read -ra siblings <<< "$SIBLINGS"
-          aggrega-cli/scripts/sibling-workspace.sh --show "${siblings[@]}"
+        # aggrega-cli's scripts/sibling-workspace.sh (its --help is the contract):
+        # with a sibling named, the later steps of the job run go in a workspace
+        # that replaces its module, and this step fails when go reads it from
+        # anywhere but the checkout; with none named it does nothing.
+        run: aggrega-cli/scripts/sibling-workspace.sh --github-env
 
       - name: Build the binary with its embedded guests
         run: aggrega-cli/scripts/build.sh
