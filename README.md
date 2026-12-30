@@ -109,7 +109,8 @@ Each prints its name and `ok` and exits 0, or names every expected refusal it di
   `scripts/check-frozen-corpus.sh --rev HEAD`, the self-tests and `shellcheck -S warning` over the scripts.
 - **Corpus** (`.github/workflows/corpus.yml`), nightly when aggrega-cli's `main` or this repository has moved
   since its last green run, and on demand: builds `aggrega` from aggrega-cli's `main` once, then runs `fast`,
-  `live` (against aggrega-hub's `main`) and `full` as parallel jobs over that binary.
+  `live` (against aggrega-hub's `main`) and `full` as parallel jobs over that binary. A run started by hand can
+  name another commit, tag or branch of aggrega-cli and aggrega-hub to judge.
 
 ## License
 

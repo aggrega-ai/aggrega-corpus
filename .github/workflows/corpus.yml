@@ -1,10 +1,12 @@
 name: Corpus
 
 # Holds the aggrega binary of aggrega-cli's main to the frozen v1beta1 documents,
-# nightly and on demand, on GitHub-hosted runners.
+# nightly and on demand, on GitHub-hosted runners. A run started by hand can name
+# another commit, tag or branch of aggrega-cli and of aggrega-hub to judge.
 #
-#   changed  Reads the heads of aggrega-cli's main and aggrega-hub's main once, so
-#            every later job uses the same commits. On the nightly schedule it
+#   changed  Reads the commits of aggrega-cli and aggrega-hub to judge once (the
+#            heads of main, unless the run names others), so every later job uses the
+#            same ones. On the nightly schedule it
 #            then finds the newest successful run of this workflow on main that
 #            built a binary (its build job's marker artifact, cli-main-<commit>,
 #            names the aggrega-cli commit it built), and skips every later job when
@@ -29,11 +31,24 @@ on:
   schedule:
     - cron: '23 2 * * *'
   workflow_dispatch:
+    inputs:
+      aggrega-cli:
+        description: 'The aggrega-cli commit, tag or branch whose binary is judged.'
+        required: false
+        default: main
+        type: string
+      aggrega-hub:
+        description: 'The aggrega-hub commit, tag or branch the plugin entities and the live catalog are read from.'
+        required: false
+        default: main
+        type: string
+
+run-name: "Corpus: aggrega-cli ${{ inputs.aggrega-cli || 'main' }}"
 
 permissions: {}
 
 concurrency:
-  group: corpus-${{ github.ref }}
+  group: corpus-${{ github.ref }}-${{ inputs.aggrega-cli || 'main' }}
   cancel-in-progress: false
 
 jobs:
@@ -56,14 +71,15 @@ jobs:
           REPO: ${{ github.repository }}
           WORKFLOW_REF: ${{ github.workflow_ref }}
           CORPUS_COMMIT: ${{ github.sha }}
+          CLI_REF: ${{ inputs.aggrega-cli || 'main' }}
+          HUB_REF: ${{ inputs.aggrega-hub || 'main' }}
         run: |
           set -euo pipefail
-          head_of() { git ls-remote "https://github.com/aggrega-ai/$1.git" refs/heads/main | cut -f1; }
-          cli="$(head_of aggrega-cli)"
-          hub="$(head_of aggrega-hub)"
-          [ -n "$cli" ] && [ -n "$hub" ] || { echo "::error::could not read the main heads of aggrega-cli and aggrega-hub"; exit 1; }
+          commit_of() { gh api "repos/aggrega-ai/$1/commits/$(jq -rn --arg r "$2" '$r|@uri')" --jq .sha; }
+          cli="$(commit_of aggrega-cli "$CLI_REF")" || { echo "::error::aggrega-cli has no commit, tag or branch $CLI_REF"; exit 1; }
+          hub="$(commit_of aggrega-hub "$HUB_REF")" || { echo "::error::aggrega-hub has no commit, tag or branch $HUB_REF"; exit 1; }
           printf 'cli=%s\nhub=%s\n' "$cli" "$hub" >> "$GITHUB_OUTPUT"
-          echo "changed: aggrega-cli main $cli, aggrega-hub main $hub, this repository $CORPUS_COMMIT"
+          echo "changed: aggrega-cli $CLI_REF $cli, aggrega-hub $HUB_REF $hub, this repository $CORPUS_COMMIT"
           if [ "$EVENT" != schedule ]; then
             echo "changed: a $EVENT run always runs"
             echo "run=true" >> "$GITHUB_OUTPUT"
@@ -89,7 +105,7 @@ jobs:
           fi
 
   build:
-    name: Build aggrega from aggrega-cli's main
+    name: Build aggrega from the aggrega-cli commit
     needs: changed
     if: needs.changed.outputs.run == 'true'
     runs-on: ubuntu-latest
@@ -190,7 +206,7 @@ jobs:
           bash scripts/frozen-corpus.sh fast --bin "$RUNNER_TEMP/bin/aggrega"
 
   live:
-    name: live (aggrega-hub's main)
+    name: live (aggrega-hub's catalog)
     needs: [changed, build]
     runs-on: ubuntu-latest
     timeout-minutes: 30
